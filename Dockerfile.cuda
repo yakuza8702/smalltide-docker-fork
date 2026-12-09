@@ -28,9 +28,19 @@ FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS build
 ARG CUDA_ARCH
 ARG GITHUB_SHA=unknown
 
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl build-essential pkg-config \
- && rm -rf /var/lib/apt/lists/*
+# apt-get update hits transient "Mirror sync in progress?" size mismatches on the Ubuntu mirrors;
+# retry with cleared list dirs instead of failing the whole build on the first attempt.
+RUN set -eux; \
+    ok=0; \
+    for i in 1 2 3 4 5; do \
+      if apt-get update -o Acquire::Retries=5 -o Acquire::http::Timeout=30; then ok=1; break; fi; \
+      echo "[smalltide-docker] apt-get update attempt $i failed; clearing lists"; \
+      rm -rf /var/lib/apt/lists/*; \
+      sleep 5; \
+    done; \
+    [ "$ok" = 1 ] || { echo "ERROR: apt-get update failed after 5 attempts" >&2; exit 1; }; \
+    apt-get install -y --no-install-recommends ca-certificates curl build-essential pkg-config; \
+    rm -rf /var/lib/apt/lists/*
 
 ENV PATH=/usr/local/cuda/bin:/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     CUDA_PATH=/usr/local/cuda \
