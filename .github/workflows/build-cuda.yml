@@ -1,0 +1,163 @@
+# Builds the SmallTide CUDA container for the current upstream release and pushes it to
+# ghcr.io/<owner>/smalltide-docker:latest and :<upstream-version>.
+#
+# The final image stage is FROM an existing precompiled upstream CUDA image, so only the
+# Rust/CUDA binary is rebuilt; the runtime layers (ubuntu 24.04 + tini + python3 + curl) are
+# reused as-is. The cargo build is gha-cached, so re-runs on an unchanged upstream are fast.
+#
+# Actions tab -> "Build SmallTide CUDA image" -> "Run workflow".
+
+name: Build SmallTide CUDA image
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Upstream tag or branch to build ('auto' = newest raspy135/SmallTide release)"
+        type: string
+        default: "auto"
+        required: true
+      base_image:
+        description: "Precompiled image used as the runtime base (only the binary is rebuilt)"
+        type: string
+        default: "ghcr.io/raspy135/smalltide:cuda-0.3.4"
+        required: true
+      cuda_archs:
+        description: "NVIDIA CUDA architectures to embed, comma-separated"
+        type: string
+        default: "sm_120,sm_89,sm_86,sm_80"
+        required: true
+      push:
+        description: "Push the image to ghcr.io (off: build only)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  UPSTREAM_REPO: raspy135/SmallTide
+  IMAGE_NAME: smalltide-docker
+
+jobs:
+  build:
+    name: Build CUDA container
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Check out this repo
+        uses: actions/checkout@v4
+
+      - name: Validate inputs
+        env:
+          CUDA_ARCHS: ${{ inputs.cuda_archs }}
+        run: |
+          echo "$CUDA_ARCHS" | grep -Eq '^sm_[0-9]+(,sm_[0-9]+)*$' \
+            || { echo "::error::cuda_archs must look like sm_120,sm_89,sm_86,sm_80"; exit 1; }
+
+      - name: Resolve upstream ref and version
+        id: ver
+        env:
+          REF_IN: ${{ inputs.upstream_ref }}
+        run: |
+          set -euo pipefail
+          ref="$REF_IN"
+          if [ -z "$ref" ] || [ "$ref" = "auto" ]; then
+            ref="$(curl -fsSL "https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest" \
+              | python3 -c 'import sys,json;print(json.load(sys.stdin)["tag_name"])')"
+            echo "auto-resolved newest release -> $ref"
+          fi
+          version="${ref#v}"
+          [ -n "$version" ] || { echo "::error::could not derive a version from '$ref'"; exit 1; }
+          {
+            echo "ref=$ref"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')/${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Building ${UPSTREAM_REPO}@${ref} (version ${version})"
+
+      - name: Clone upstream source
+        env:
+          REF: ${{ steps.ver.outputs.ref }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$REF" "https://github.com/${UPSTREAM_REPO}.git" upstream
+          echo "upstream VERSION: $(tr -d '[:space:]' < upstream/VERSION)"
+          echo "resolved ref:     $REF"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to ghcr.io
+        if: ${{ inputs.push }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: upstream
+          file: ${{ github.workspace }}/Dockerfile.cuda
+          build-args: |
+            BASE_IMAGE=${{ inputs.base_image }}
+            CUDA_ARCH=${{ inputs.cuda_archs }}
+            GITHUB_SHA=${{ github.sha }}
+          tags: |
+            ${{ steps.ver.outputs.image }}:latest
+            ${{ steps.ver.outputs.image }}:${{ steps.ver.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.ver.outputs.version }}
+          push: ${{ inputs.push }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test the image
+        env:
+          IMAGE: ${{ steps.ver.outputs.image }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint sh "${IMAGE}:latest" -c '
+            set -e
+            cat /opt/smalltide/VERSION
+            test -x /opt/smalltide/smalltide-cli && echo "smalltide-cli: present"
+            test -x /usr/bin/tini && echo "tini: present"
+            command -v python3 >/dev/null && echo "python3: present"
+            test -f /opt/smalltide/scripts/download_qwen4.sh && echo "download_qwen4.sh: present"
+            echo "SMALLTIDE_AUTO_SETUP=$SMALLTIDE_AUTO_SETUP"
+          '
+          built="$(docker run --rm --entrypoint cat "${IMAGE}:latest" /opt/smalltide/VERSION | tr -d '[:space:]')"
+          [ "$built" = "$VERSION" ] || { echo "::error::image VERSION '$built' != expected '$VERSION'"; exit 1; }
+          echo "smoke test ok: image carries version $built"
+
+      - name: Summary
+        env:
+          IMAGE: ${{ steps.ver.outputs.image }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          REF: ${{ steps.ver.outputs.ref }}
+          BASE_IMAGE: ${{ inputs.base_image }}
+          CUDA_ARCHS: ${{ inputs.cuda_archs }}
+          PUSHED: ${{ inputs.push }}
+        run: |
+          {
+            echo "### SmallTide CUDA container"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Upstream | \`${UPSTREAM_REPO}@${REF}\` |"
+            echo "| Version | \`${VERSION}\` |"
+            echo "| Base image | \`${BASE_IMAGE}\` (precompiled; only the binary is rebuilt) |"
+            echo "| Kernels | \`${CUDA_ARCHS}\` |"
+            echo "| Tags | \`${IMAGE}:latest\`, \`${IMAGE}:${VERSION}\` |"
+            echo "| Pushed | ${PUSHED} |"
+            echo ""
+            echo "Auto-install is disabled (\`SMALLTIDE_AUTO_SETUP=0\`) and the entrypoint serves directly."
+            echo "Make the package public under GitHub Packages if you pull it without credentials."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,52 @@
+# SmallTide CUDA container built by .github/workflows/build-cuda.yml in this repo.
+#
+# Why this differs from ../smalltide/compose.yaml (the run stuck on 0.3.4):
+#   * image is ghcr.io/yakuza8702/smalltide-docker — the 0.3.6 binary rebuilt on the
+#     precompiled upstream CUDA base, tagged :latest and :<upstream version>.
+#   * auto-install is off twice over: SMALLTIDE_AUTO_SETUP=0 in the image and in the
+#     environment here, plus the entrypoint override that calls smalltide-cli directly, so
+#     neither the base image's cloud-bench entrypoint nor entrypoint.sh setup() ever runs.
+#   * the model is pre-downloaded and pre-packed in the data volume, so the first start only
+#     loads weights — no download, no pack stall on the first request.
+#
+# Runbook: README.md. Port 8154 is shared with polystrata: stop that container first.
+name: smalltide-docker
+
+services:
+  smalltide:
+    # :latest tracks the newest upstream build; pin :0.3.6 (or any version tag) to freeze it.
+    image: ${SMALLTIDE_IMAGE:-ghcr.io/yakuza8702/smalltide-docker:latest}
+    container_name: smalltide-docker
+    restart: unless-stopped
+    working_dir: /data
+    entrypoint: ["tini", "--", "/opt/smalltide/smalltide-cli"]
+    command: ["serve", "/data/.env"]
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      SMALLTIDE_HOST: "0.0.0.0"
+      SMALLTIDE_PORT: "8000"
+      # 0 = never auto-download or auto-pack; download.sh + pack-qwen4 do it explicitly.
+      SMALLTIDE_AUTO_SETUP: "0"
+      HF_TOKEN: ${HF_TOKEN:-}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    shm_size: 16g
+    ulimits:
+      memlock: -1
+    ports:
+      # 0.0.0.0 so other containers/hosts reach it; loopback bind is unreachable from outside.
+      - "0.0.0.0:${SMALLTIDE_BIND_PORT:-8154}:8000"
+    volumes:
+      - .:/data
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30m
+      retries: 3

@@ -1,0 +1,91 @@
+# syntax=docker/dockerfile:1
+#
+# SmallTide CUDA container for NVIDIA RTX 30 / 40 / 50 and RTX PRO GPUs, built ON TOP OF an
+# existing precompiled upstream image so that only the Rust/CUDA binary is rebuilt:
+#
+#   stage 1 (build)  nvidia/cuda:12.8.1-devel-ubuntu24.04 + rustup
+#                    -> cargo build --release -p smalltide-cli with embedded multi-arch cubins
+#                       (sm_120, sm_89, sm_86, sm_80), verified non-empty per arch.
+#   stage 2 (final)  FROM ${BASE_IMAGE}  (default ghcr.io/raspy135/smalltide:cuda-0.3.4)
+#                    -> the precompiled image already carries ubuntu 24.04, ca-certificates,
+#                       curl, python3, tini and the /opt/smalltide layout; its runtime layers are
+#                       reused untouched and only /opt/smalltide is replaced by the fresh tree.
+#
+# Build context = the upstream SmallTide source tree at the requested ref (the workflow clones it
+# shallow), so `COPY . .` sees crates/, scripts/, bench/, profiles/, .env.*.example, VERSION.
+# Upstream's own .dockerignore keeps target/, models/, weights/ and *.safetensors out.
+#
+# Auto-install is OFF: SMALLTIDE_AUTO_SETUP=0 is baked in and the entrypoint runs the server
+# directly, so nothing downloads or packs unless you ask (see compose.yaml and README.md).
+
+ARG BASE_IMAGE=ghcr.io/raspy135/smalltide:cuda-0.3.4
+ARG CUDA_ARCH=sm_120,sm_89,sm_86,sm_80
+
+# ---------------------------------------------------------------------------------------------
+# stage 1: compile smalltide-cli from the upstream source tree
+# ---------------------------------------------------------------------------------------------
+FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS build
+ARG CUDA_ARCH
+ARG GITHUB_SHA=unknown
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl build-essential pkg-config \
+ && rm -rf /var/lib/apt/lists/*
+
+ENV PATH=/usr/local/cuda/bin:/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    CUDA_PATH=/usr/local/cuda \
+    SMALLTIDE_CUDA_ARCH=${CUDA_ARCH}
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
+ && nvcc --version | head -n 4
+
+WORKDIR /src
+COPY . .
+
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release -p smalltide-cli --bin smalltide-cli \
+ && for a in $(echo "$CUDA_ARCH" | tr ',' ' '); do \
+        f=$(find /src/target/release/build -name "smalltide_${a}.cubin" -print -quit); \
+        sz=$( [ -n "$f" ] && stat -c %s "$f" || echo 0 ); \
+        echo "[smalltide-docker] $a cubin: ${sz} bytes ($f)"; \
+        [ "$sz" -gt 1024 ] || { echo "ERROR: missing/empty cubin for $a" >&2; exit 1; }; \
+    done \
+ && mkdir -p /out/scripts /out/profiles /out/bench \
+ && install -m 755 /src/target/release/smalltide-cli /out/smalltide-cli \
+ && install -m 755 /src/smalltide.sh /out/smalltide.sh \
+ && install -m 755 /src/scripts/download_qwen4.sh /out/scripts/download_qwen4.sh \
+ && install -m 755 /src/scripts/download_inkling2.sh /out/scripts/download_inkling2.sh \
+ && install -m 755 /src/bench/cloud_bench.sh /out/bench/cloud_bench.sh \
+ && cp /src/bench/bench.py /src/bench/edit_source.py.txt /out/bench/ \
+ && cp /src/profiles/*.json /out/profiles/ \
+ && cp /src/.env.*.example /src/VERSION /src/LICENSE /out/ \
+ && echo "${GITHUB_SHA}" > /out/BUILD_SHA
+
+# ---------------------------------------------------------------------------------------------
+# stage 2: the precompiled upstream CUDA image is the runtime; swap in the fresh /opt/smalltide
+# ---------------------------------------------------------------------------------------------
+FROM ${BASE_IMAGE}
+
+ARG GITHUB_SHA=unknown
+
+LABEL org.opencontainers.image.title="SmallTide CUDA (smalltide-docker)" \
+      org.opencontainers.image.description="Adaptive native NVFP4 MoE inference for Qwen4-35B-A3B on NVIDIA CUDA GPUs; rebuilt binary on a precompiled SmallTide CUDA base" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.base.name="ghcr.io/raspy135/smalltide:cuda-0.3.4" \
+      org.opencontainers.image.revision="${GITHUB_SHA}"
+
+# Clean swap: drop the base image's 0.3.4 tree so no stale binary, script or profile survives.
+RUN rm -rf /opt/smalltide
+COPY --from=build /out /opt/smalltide
+
+# Auto-install off: the entrypoint never downloads or packs, and serve() must not either.
+ENV SMALLTIDE_AUTO_SETUP=0
+
+WORKDIR /data
+VOLUME /data
+EXPOSE 8000
+
+# Serve directly instead of the base image's cloud-bench entrypoint.
+ENTRYPOINT ["tini", "--", "/opt/smalltide/smalltide-cli"]
+CMD ["serve", "/data/.env"]
