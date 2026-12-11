@@ -107,7 +107,6 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.ver.outputs.version }}
           push: ${{ inputs.push }}
-          load: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -117,7 +116,8 @@ jobs:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
           set -euo pipefail
-          docker run --rm --entrypoint sh "${IMAGE}:latest" -c '
+          docker pull "${IMAGE}:${VERSION}"
+          docker run --rm --entrypoint sh "${IMAGE}:${VERSION}" -c '
             set -e
             cat /opt/smalltide/VERSION
             test -x /opt/smalltide/smalltide-cli && echo "smalltide-cli: present"
@@ -126,7 +126,7 @@ jobs:
             test -f /opt/smalltide/scripts/download_qwen4.sh && echo "download_qwen4.sh: present"
             echo "SMALLTIDE_AUTO_SETUP=$SMALLTIDE_AUTO_SETUP"
           '
-          built="$(docker run --rm --entrypoint cat "${IMAGE}:latest" /opt/smalltide/VERSION | tr -d '[:space:]')"
+          built="$(docker run --rm --entrypoint cat "${IMAGE}:${VERSION}" /opt/smalltide/VERSION | tr -d '[:space:]')"
           [ "$built" = "$VERSION" ] || { echo "::error::image VERSION '$built' != expected '$VERSION'"; exit 1; }
           echo "smoke test ok: image carries version $built"
 
