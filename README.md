@@ -5,20 +5,23 @@ pushed to `ghcr.io/yakuza8702/smalltide-docker`.
 
 Upstream ships **no CUDA image for 0.3.7**: GHCR `raspy135/smalltide` only carries
 `cuda-0.2.3`, `cuda-0.3.4` and `cuda-latest` (same digest as `cuda-0.3.4`), and the v0.3.7 release
-assets are `linux-aarch64-cuda.tar.gz` plus two Windows zips — no linux-x86_64 binary. So this repo
-compiles the 0.3.7 binary itself and layers it on the precompiled upstream image.
+assets are `linux-aarch64-cuda.tar.gz` plus two Windows zips — no linux-x86_64 binary. So instead of
+compiling, this repo downloads that precompiled aarch64 tree (sha256-verified) and lays it into an
+arm64 Ubuntu base. The image is therefore **linux/arm64** and the build is a single download + apt
+install — no Rust/CUDA compile, which keeps it well inside the GitHub Actions free tier.
 
 ## How the image is built
 
-`Dockerfile.cuda` is two stages:
+`Dockerfile.cuda` is two stages and does **not** compile anything:
 
 | stage | base | what happens |
 |---|---|---|
-| build | `nvidia/cuda:12.8.1-devel-ubuntu24.04` + rustup | `cargo build --release -p smalltide-cli` against the upstream source tree, embedding cubins for `sm_120,sm_89,sm_86,sm_80`; each cubin is verified non-empty |
-| final | `ghcr.io/raspy135/smalltide:cuda-0.3.4` (**precompiled**) | the base image's ubuntu 24.04 + tini + python3 + curl runtime layers are reused untouched; `/opt/smalltide` is wiped and replaced by the freshly built tree |
+| fetch | `ubuntu:24.04` (build platform) | `curl` the upstream `smalltide-v0.3.7-linux-aarch64-cuda.tar.gz`, verify its sha256, unpack to `/out` |
+| final | `ubuntu:24.04` (**linux/arm64**) | install `tini` + `python3` + `curl`, wipe `/opt/smalltide`, copy the precompiled tree in |
 
-Only the binary and its scripts/profiles are rebuilt — that is what keeps the build short, and the
-cargo registry plus `target/` are gha-cached between runs.
+The precompiled `smalltide-cli` is aarch64, so the workflow builds with `--platform linux/arm64` and
+runs the smoke test under QEMU. The binary needs only the NVIDIA driver's `libcuda.so.1` at run time
+(no CUDA Toolkit), injected by the NVIDIA container runtime.
 
 ## Running the workflow
 
@@ -27,8 +30,7 @@ cargo registry plus `target/` are gha-cached between runs.
 | input | default | meaning |
 |---|---|---|
 | `upstream_ref` | `v0.3.7` | upstream tag/branch to build; `auto` resolves the newest `raspy135/SmallTide` release |
-| `base_image` | `ghcr.io/raspy135/smalltide:cuda-0.3.4` | precompiled runtime base |
-| `cuda_archs` | `sm_120,sm_89,sm_86,sm_80` | architectures to embed |
+| `base_image` | `ubuntu:24.04` | arm64 runtime base the precompiled tree is laid into |
 | `push` | true | push to ghcr.io (off = build only) |
 
 Tags pushed: `ghcr.io/yakuza8702/smalltide-docker:latest` and `:<upstream version>` (e.g. `0.3.7`),
@@ -85,8 +87,8 @@ here is a copy of the working one plus `SMALLTIDE_AUTO_SETUP=0` and `SMALLTIDE_K
 
 | path | purpose |
 |---|---|
-| `Dockerfile.cuda` | two-stage build: compile upstream, layer onto the precompiled CUDA image |
-| `.github/workflows/build-cuda.yml` | dispatch workflow: resolve version, clone upstream, build, push, smoke test |
+| `Dockerfile.cuda` | two-stage build: fetch the precompiled aarch64 tree, lay it into an arm64 base (no compile) |
+| `.github/workflows/build-cuda.yml` | dispatch workflow: resolve version, QEMU + buildx arm64 build, push, smoke test |
 | `compose.yaml` | runs the image, auto-install off, GPU reservation, port 8154 |
 | `.env` | 12 GB class engine profile for the Qwen4 checkpoint |
 | `download.sh` | resumable weights + drafter download |

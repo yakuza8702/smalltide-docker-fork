@@ -1,9 +1,10 @@
 # Builds the SmallTide CUDA container for the current upstream release and pushes it to
 # ghcr.io/<owner>/smalltide-docker:latest and :<upstream-version>.
 #
-# The final image stage is FROM an existing precompiled upstream CUDA image, so only the
-# Rust/CUDA binary is rebuilt; the runtime layers (ubuntu 24.04 + tini + python3 + curl) are
-# reused as-is. The cargo build is gha-cached, so re-runs on an unchanged upstream are fast.
+# NO COMPILE: the upstream release ships a precompiled linux-aarch64 CUDA tree, so the image just
+# downloads that tarball (sha256-verified) and lays it into an arm64 Ubuntu base. The binary is
+# aarch64, so the image is built for linux/arm64 and the smoke test runs under QEMU. This keeps the
+# build to a single download + apt install instead of a full Rust/CUDA compile.
 #
 # Actions tab -> "Build SmallTide CUDA image" -> "Run workflow".
 
@@ -18,14 +19,9 @@ on:
         default: "v0.3.7"
         required: true
       base_image:
-        description: "Precompiled image used as the runtime base (only the binary is rebuilt)"
+        description: "Arm64 runtime base the precompiled tree is laid into"
         type: string
-        default: "ghcr.io/raspy135/smalltide:cuda-0.3.4"
-        required: true
-      cuda_archs:
-        description: "NVIDIA CUDA architectures to embed, comma-separated"
-        type: string
-        default: "sm_120,sm_89,sm_86,sm_80"
+        default: "ubuntu:24.04"
         required: true
       push:
         description: "Push the image to ghcr.io (off: build only)"
@@ -44,18 +40,11 @@ jobs:
   build:
     name: Build CUDA container
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 30
 
     steps:
       - name: Check out this repo
         uses: actions/checkout@v4
-
-      - name: Validate inputs
-        env:
-          CUDA_ARCHS: ${{ inputs.cuda_archs }}
-        run: |
-          echo "$CUDA_ARCHS" | grep -Eq '^sm_[0-9]+(,sm_[0-9]+)*$' \
-            || { echo "::error::cuda_archs must look like sm_120,sm_89,sm_86,sm_80"; exit 1; }
 
       - name: Resolve upstream ref and version
         id: ver
@@ -87,14 +76,8 @@ jobs:
           echo "image=ghcr.io/$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')/${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
           echo "Building ${UPSTREAM_REPO}@${ref} (version ${version})"
 
-      - name: Clone upstream source
-        env:
-          REF: ${{ steps.ver.outputs.ref }}
-        run: |
-          set -euo pipefail
-          git clone --depth 1 --branch "$REF" "https://github.com/${UPSTREAM_REPO}.git" upstream
-          echo "upstream VERSION: $(tr -d '[:space:]' < upstream/VERSION)"
-          echo "resolved ref:     $REF"
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
@@ -110,13 +93,12 @@ jobs:
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
-          context: upstream
+          context: ${{ github.workspace }}
           file: ${{ github.workspace }}/Dockerfile.cuda
+          platform: linux/arm64
           build-args: |
             BASE_IMAGE=${{ inputs.base_image }}
-            CUDA_ARCH=${{ inputs.cuda_archs }}
             GITHUB_SHA=${{ github.sha }}
-            IMAGE_VERSION=${{ steps.ver.outputs.version }}
           tags: |
             ${{ steps.ver.outputs.image }}:latest
             ${{ steps.ver.outputs.image }}:${{ steps.ver.outputs.version }}
@@ -153,7 +135,6 @@ jobs:
           VERSION: ${{ steps.ver.outputs.version }}
           REF: ${{ steps.ver.outputs.ref }}
           BASE_IMAGE: ${{ inputs.base_image }}
-          CUDA_ARCHS: ${{ inputs.cuda_archs }}
           PUSHED: ${{ inputs.push }}
         run: |
           {
@@ -163,8 +144,8 @@ jobs:
             echo "|---|---|"
             echo "| Upstream | \`${UPSTREAM_REPO}@${REF}\` |"
             echo "| Version | \`${VERSION}\` |"
-            echo "| Base image | \`${BASE_IMAGE}\` (precompiled; only the binary is rebuilt) |"
-            echo "| Kernels | \`${CUDA_ARCHS}\` |"
+            echo "| Base image | \`${BASE_IMAGE}\` (arm64; precompiled tree laid in, no compile) |"
+            echo "| Platform | \`linux/arm64\` (upstream ships an aarch64 binary) |"
             echo "| Tags | \`${IMAGE}:latest\`, \`${IMAGE}:${VERSION}\` |"
             echo "| Pushed | ${PUSHED} |"
             echo ""
