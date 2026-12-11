@@ -107,6 +107,10 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.ver.outputs.version }}
           push: ${{ inputs.push }}
+          # arm64-only image: push a single manifest, not a provenance index. The index's platform
+          # descriptor came out amd64 (stale GHA cache from earlier amd64 pushes), so
+          # `docker pull --platform linux/arm64` failed with "no matching manifest for linux/arm64".
+          provenance: false
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
