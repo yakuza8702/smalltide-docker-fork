@@ -15,7 +15,7 @@ on:
       upstream_ref:
         description: "Upstream tag or branch to build ('auto' = newest raspy135/SmallTide release)"
         type: string
-        default: "auto"
+        default: "v0.3.7"
         required: true
       base_image:
         description: "Precompiled image used as the runtime base (only the binary is rebuilt)"
@@ -65,8 +65,17 @@ jobs:
           set -euo pipefail
           ref="$REF_IN"
           if [ -z "$ref" ] || [ "$ref" = "auto" ]; then
-            ref="$(curl -fsSL "https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest" \
-              | python3 -c 'import sys,json;print(json.load(sys.stdin)["tag_name"])')"
+            # Unauthenticated api.github.com is rate-limited and can 403 mid-run; prefer the
+            # authenticated gh CLI, fall back to curl, and retry so a transient blip does not
+            # kill the whole build at this step.
+            ref=""
+            for i in 1 2 3; do
+              if ref="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq .tag_name 2>/dev/null)" && [ -n "$ref" ]; then break; fi
+              if ref="$(curl -fsSL "https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest" \
+                    | python3 -c 'import sys,json;print(json.load(sys.stdin)["tag_name"])' 2>/dev/null)" && [ -n "$ref" ]; then break; fi
+              ref=""; sleep 3
+            done
+            [ -n "$ref" ] || { echo "::error::could not resolve newest ${UPSTREAM_REPO} release"; exit 1; }
             echo "auto-resolved newest release -> $ref"
           fi
           version="${ref#v}"
@@ -107,6 +116,7 @@ jobs:
             BASE_IMAGE=${{ inputs.base_image }}
             CUDA_ARCH=${{ inputs.cuda_archs }}
             GITHUB_SHA=${{ github.sha }}
+            IMAGE_VERSION=${{ steps.ver.outputs.version }}
           tags: |
             ${{ steps.ver.outputs.image }}:latest
             ${{ steps.ver.outputs.image }}:${{ steps.ver.outputs.version }}

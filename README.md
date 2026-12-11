@@ -3,10 +3,10 @@
 CUDA container for [SmallTide](https://github.com/raspy135/SmallTide) built by GitHub Actions and
 pushed to `ghcr.io/yakuza8702/smalltide-docker`.
 
-Upstream ships **no CUDA image for 0.3.6**: GHCR `raspy135/smalltide` only carries
-`cuda-0.2.3`, `cuda-0.3.4` and `cuda-latest` (same digest as `cuda-0.3.4`), and the v0.3.6 release
+Upstream ships **no CUDA image for 0.3.7**: GHCR `raspy135/smalltide` only carries
+`cuda-0.2.3`, `cuda-0.3.4` and `cuda-latest` (same digest as `cuda-0.3.4`), and the v0.3.7 release
 assets are `linux-aarch64-cuda.tar.gz` plus two Windows zips — no linux-x86_64 binary. So this repo
-compiles the 0.3.6 binary itself and layers it on the precompiled upstream image.
+compiles the 0.3.7 binary itself and layers it on the precompiled upstream image.
 
 ## How the image is built
 
@@ -26,12 +26,12 @@ cargo registry plus `target/` are gha-cached between runs.
 
 | input | default | meaning |
 |---|---|---|
-| `upstream_ref` | `auto` | upstream tag/branch to build; `auto` resolves the newest `raspy135/SmallTide` release |
+| `upstream_ref` | `v0.3.7` | upstream tag/branch to build; `auto` resolves the newest `raspy135/SmallTide` release |
 | `base_image` | `ghcr.io/raspy135/smalltide:cuda-0.3.4` | precompiled runtime base |
 | `cuda_archs` | `sm_120,sm_89,sm_86,sm_80` | architectures to embed |
 | `push` | true | push to ghcr.io (off = build only) |
 
-Tags pushed: `ghcr.io/yakuza8702/smalltide-docker:latest` and `:<upstream version>` (e.g. `0.3.6`),
+Tags pushed: `ghcr.io/yakuza8702/smalltide-docker:latest` and `:<upstream version>` (e.g. `0.3.7`),
 so versions stay distinguishable. The run ends with a smoke test that checks `/opt/smalltide/VERSION`
 matches the resolved version and that `smalltide-cli`, `tini`, `python3` and
 `scripts/download_qwen4.sh` are present.
@@ -74,7 +74,7 @@ lm_head, `EXPERT_VRAM_MB=7728` / `EXPERT_RAM_MB=30700` / `PLE_RAM_MB=256`, TideL
 onto this image without touching its data volume:
 
 ```bash
-SMALLTIDE_IMAGE=ghcr.io/yakuza8702/smalltide-docker:0.3.6 \
+SMALLTIDE_IMAGE=ghcr.io/yakuza8702/smalltide-docker:0.3.7 \
   docker compose -f ../smalltide/compose.yaml up -d
 ```
 

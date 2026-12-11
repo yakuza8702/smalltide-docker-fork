@@ -27,6 +27,10 @@ ARG CUDA_ARCH=sm_120,sm_89,sm_86,sm_80
 FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS build
 ARG CUDA_ARCH
 ARG GITHUB_SHA=unknown
+# Tag-derived release version. Upstream's in-tree VERSION can lag the tag (v0.3.7 ships
+# VERSION=0.3.6), so when the workflow passes it we stamp the image with the release version
+# to keep /opt/smalltide/VERSION consistent with the tag and the smoke test.
+ARG IMAGE_VERSION=
 
 # apt-get update hits transient "Mirror sync in progress?" size mismatches on the Ubuntu mirrors;
 # retry with cleared list dirs instead of failing the whole build on the first attempt.
@@ -70,7 +74,8 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
  && cp /src/bench/bench.py /src/bench/edit_source.py.txt /out/bench/ \
  && cp /src/profiles/*.json /out/profiles/ \
  && cp /src/.env.*.example /src/VERSION /src/LICENSE /out/ \
- && echo "${GITHUB_SHA}" > /out/BUILD_SHA
+ && echo "${GITHUB_SHA}" > /out/BUILD_SHA \
+ && if [ -n "${IMAGE_VERSION}" ]; then echo "${IMAGE_VERSION}" > /out/VERSION; fi
 
 # ---------------------------------------------------------------------------------------------
 # stage 2: the precompiled upstream CUDA image is the runtime; swap in the fresh /opt/smalltide
