@@ -18,7 +18,7 @@ ARG RELEASE_SHA256=f1044e52ba5014e9dba2ec486c78873b7e7f4e3c200190ef28265645d488d
 # ---------------------------------------------------------------------------------------------
 # stage 1: fetch + verify + unpack the precompiled release tree (runs on the build platform)
 # ---------------------------------------------------------------------------------------------
-FROM --platform=$BUILDPLATFORM ${BASE_IMAGE} AS fetch
+FROM --platform=linux/amd64 ${BASE_IMAGE} AS fetch
 ARG RELEASE_TARBALL
 ARG RELEASE_SHA256
 RUN set -eux; \
@@ -34,7 +34,7 @@ RUN set -eux; \
 # ---------------------------------------------------------------------------------------------
 # stage 2: arm64 runtime — ubuntu + tini/python3/curl, then the precompiled tree at /opt/smalltide
 # ---------------------------------------------------------------------------------------------
-FROM --platform=$TARGETPLATFORM ${BASE_IMAGE}
+FROM --platform=linux/arm64 ${BASE_IMAGE}
 ARG GITHUB_SHA=unknown
 
 LABEL org.opencontainers.image.title="SmallTide CUDA (smalltide-docker)" \
