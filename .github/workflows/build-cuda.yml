@@ -62,20 +62,33 @@ jobs:
         id: ver
         env:
           REF_IN: ${{ inputs.upstream_ref }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           ref="$REF_IN"
           if [ -z "$ref" ] || [ "$ref" = "auto" ]; then
-            # Unauthenticated api.github.com is rate-limited and can 403 mid-run; prefer the
-            # authenticated gh CLI, fall back to curl, and retry so a transient blip does not
-            # kill the whole build at this step.
+            # Unauthenticated api.github.com is rate-limited (shared runner IPs 403 quickly),
+            # and gh needs a token in Actions. Order: authenticated gh api (true latest
+            # release) -> git ls-remote tags (no API quota at all) -> unauthenticated curl.
             ref=""
-            for i in 1 2 3; do
-              if ref="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq .tag_name 2>/dev/null)" && [ -n "$ref" ]; then break; fi
-              if ref="$(curl -fsSL "https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest" \
-                    | python3 -c 'import sys,json;print(json.load(sys.stdin)["tag_name"])' 2>/dev/null)" && [ -n "$ref" ]; then break; fi
-              ref=""; sleep 3
-            done
+            if candidate="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq .tag_name 2>/dev/null)" && [ -n "$candidate" ]; then
+              ref="$candidate"
+            fi
+            if [ -z "$ref" ]; then
+              candidate="$(git ls-remote --tags "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null \
+                | sed -E 's|.*refs/tags/(v[^[:space:]]+)[^[:space:]]*$|\1|' \
+                | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+              [ -n "$candidate" ] && ref="$candidate"
+            fi
+            if [ -z "$ref" ]; then
+              for i in 1 2 3; do
+                if candidate="$(curl -fsSL "https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest" \
+                      | python3 -c 'import sys,json;print(json.load(sys.stdin)["tag_name"])' 2>/dev/null)" && [ -n "$candidate" ]; then
+                  ref="$candidate"; break
+                fi
+                sleep 3
+              done
+            fi
             [ -n "$ref" ] || { echo "::error::could not resolve newest ${UPSTREAM_REPO} release"; exit 1; }
             echo "auto-resolved newest release -> $ref"
           fi
