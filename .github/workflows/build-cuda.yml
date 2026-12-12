@@ -1,10 +1,17 @@
-# Builds the SmallTide CUDA container for the current upstream release and pushes it to
-# ghcr.io/<owner>/smalltide-docker:latest and :<upstream-version>.
+# Builds the SmallTide CUDA container for linux/amd64 and pushes it to
+# ghcr.io/<owner>/smalltide-docker:latest, :<upstream-version>, :cuda-<upstream-version>
+# and :cuda-latest.
 #
-# NO COMPILE: the upstream release ships a precompiled linux-aarch64 CUDA tree, so the image just
-# downloads that tarball (sha256-verified) and lays it into an arm64 Ubuntu base. The binary is
-# aarch64, so the image is built for linux/arm64 and the smoke test runs under QEMU. This keeps the
-# build to a single download + apt install instead of a full Rust/CUDA compile.
+# COMPILE FROM SOURCE: upstream ships no Linux x86_64 prebuilt (its CUDA tarball is
+# linux-aarch64 for DGX Spark/GB10; its x64 builds are Windows zips), so — following
+# upstream's own docker/Dockerfile.cuda recipe — this workflow checks out the newest
+# upstream release first and compiles smalltide-cli from those sources in an
+# nvidia/cuda builder, embedding sm_120,sm_89,sm_86,sm_80 cubins (RTX 50/40/30 & RTX PRO).
+# The runner is amd64 and the image is linux/amd64: no QEMU needed.
+#
+# Each run fetches upstream changes first: set upstream_ref to 'auto' (default) for the
+# newest raspy135/SmallTide release, or pin a tag/branch. Image tags follow the upstream
+# release version (the VERSION file of the checked-out upstream tree).
 #
 # Actions tab -> "Build SmallTide CUDA image" -> "Run workflow".
 
@@ -16,10 +23,15 @@ on:
       upstream_ref:
         description: "Upstream tag or branch to build ('auto' = newest raspy135/SmallTide release)"
         type: string
-        default: "v0.3.7"
+        default: "auto"
+        required: true
+      cuda_archs:
+        description: "NVIDIA CUDA architectures to embed, comma-separated"
+        type: string
+        default: "sm_120,sm_89,sm_86,sm_80"
         required: true
       base_image:
-        description: "Arm64 runtime base the precompiled tree is laid into"
+        description: "Amd64 runtime base the compiled tree is laid into"
         type: string
         default: "ubuntu:24.04"
         required: true
@@ -40,13 +52,13 @@ jobs:
   build:
     name: Build CUDA container
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 120
 
     steps:
       - name: Check out this repo
         uses: actions/checkout@v4
 
-      - name: Resolve upstream ref and version
+      - name: Resolve upstream ref
         id: ver
         env:
           REF_IN: ${{ inputs.upstream_ref }}
@@ -67,17 +79,53 @@ jobs:
             [ -n "$ref" ] || { echo "::error::could not resolve newest ${UPSTREAM_REPO} release"; exit 1; }
             echo "auto-resolved newest release -> $ref"
           fi
-          version="${ref#v}"
-          [ -n "$version" ] || { echo "::error::could not derive a version from '$ref'"; exit 1; }
-          {
-            echo "ref=$ref"
-            echo "version=$version"
-          } >> "$GITHUB_OUTPUT"
+          [ -n "$ref" ] || { echo "::error::empty upstream ref"; exit 1; }
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
           echo "image=ghcr.io/$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')/${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
-          echo "Building ${UPSTREAM_REPO}@${ref} (version ${version})"
+          echo "Will fetch ${UPSTREAM_REPO}@${ref} and compile it for linux/amd64"
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+      - name: Validate CUDA archs
+        env:
+          CUDA_ARCHS: ${{ inputs.cuda_archs }}
+        run: |
+          echo "$CUDA_ARCHS" | grep -Eq '^sm_[0-9]+(,sm_[0-9]+)*$' \
+            || { echo "::error::cuda_archs must look like sm_120,sm_89,sm_86,sm_80"; exit 1; }
+
+      - name: Fetch upstream source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ steps.ver.outputs.ref }}
+          path: upstream
+          fetch-depth: 1
+
+      - name: Determine upstream version
+        id: meta
+        run: |
+          set -euo pipefail
+          # Image tags follow the upstream release version: the release tag minus 'v'
+          # (upstream's VERSION file lags its tags, e.g. tag v0.3.8 still carries VERSION
+          # 0.3.7 — the Dockerfile aligns VERSION to the tag during the build).
+          # For non-tag refs (branch builds), fall back to the fetched tree's VERSION file.
+          ref="${{ steps.ver.outputs.ref }}"
+          case "$ref" in
+            v[0-9]*.[0-9]*.[0-9]*) version="${ref#v}" ;;
+            *) version="$(tr -d '[:space:]' < upstream/VERSION 2>/dev/null || true)" ;;
+          esac
+          [ -n "$version" ] || { echo "::error::could not derive a version"; exit 1; }
+          {
+            echo "version=$version"
+            echo "tags<<EOF"
+            echo "${{ steps.ver.outputs.image }}:latest"
+            echo "${{ steps.ver.outputs.image }}:${version}"
+            echo "${{ steps.ver.outputs.image }}:cuda-${version}"
+            echo "${{ steps.ver.outputs.image }}:cuda-latest"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          echo "Upstream version $version (${{ steps.ver.outputs.ref }})"
+
+      - name: Stage this repo's Dockerfile into the upstream tree
+        run: cp Dockerfile.cuda upstream/Dockerfile.cuda-fork
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
@@ -93,23 +141,22 @@ jobs:
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
-          context: ${{ github.workspace }}
-          file: ${{ github.workspace }}/Dockerfile.cuda
-          platform: linux/arm64
+          context: ${{ github.workspace }}/upstream
+          file: ${{ github.workspace }}/upstream/Dockerfile.cuda-fork
+          platforms: linux/amd64
           build-args: |
             BASE_IMAGE=${{ inputs.base_image }}
+            CUDA_ARCH=${{ inputs.cuda_archs }}
+            UPSTREAM_REF=${{ steps.ver.outputs.ref }}
             GITHUB_SHA=${{ github.sha }}
-          tags: |
-            ${{ steps.ver.outputs.image }}:latest
-            ${{ steps.ver.outputs.image }}:${{ steps.ver.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ steps.ver.outputs.version }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
           push: ${{ inputs.push }}
-          # arm64-only image: push a single manifest, not a provenance index. The index's platform
-          # descriptor came out amd64 (stale GHA cache from earlier amd64 pushes), so
-          # `docker pull --platform linux/arm64` failed with "no matching manifest for linux/arm64".
+          load: ${{ !inputs.push }}
+          # Single-platform image: push a single manifest, not a provenance index.
           provenance: false
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -117,10 +164,15 @@ jobs:
       - name: Smoke test the image
         env:
           IMAGE: ${{ steps.ver.outputs.image }}
-          VERSION: ${{ steps.ver.outputs.version }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PUSHED: ${{ inputs.push }}
         run: |
           set -euo pipefail
-          docker pull "${IMAGE}:${VERSION}"
+          if [ "$PUSHED" = "true" ]; then
+            docker pull "${IMAGE}:${VERSION}"
+          else
+            echo "push disabled: smoke-testing the locally loaded image"
+          fi
           docker run --rm --entrypoint sh "${IMAGE}:${VERSION}" -c '
             set -e
             cat /opt/smalltide/VERSION
@@ -128,30 +180,36 @@ jobs:
             test -x /usr/bin/tini && echo "tini: present"
             command -v python3 >/dev/null && echo "python3: present"
             test -f /opt/smalltide/scripts/download_qwen4.sh && echo "download_qwen4.sh: present"
+            python3 -c "import struct; m=struct.unpack(\"<H\", open(\"/opt/smalltide/smalltide-cli\",\"rb\").read(20)[18:20])[0]; assert m==62, f\"ELF machine {m} != 62 (x86-64)\"; print(\"smalltide-cli: ELF x86-64 ok\")"
             echo "SMALLTIDE_AUTO_SETUP=$SMALLTIDE_AUTO_SETUP"
           '
+          # The binary itself needs a GPU/driver to do real work; on the runner just show it starts.
+          docker run --rm --entrypoint /opt/smalltide/smalltide-cli "${IMAGE}:${VERSION}" --help 2>&1 | head -n 20 \
+            || echo "(binary did not print help on the GPU-less runner; not fatal)"
           built="$(docker run --rm --entrypoint cat "${IMAGE}:${VERSION}" /opt/smalltide/VERSION | tr -d '[:space:]')"
           [ "$built" = "$VERSION" ] || { echo "::error::image VERSION '$built' != expected '$VERSION'"; exit 1; }
-          echo "smoke test ok: image carries version $built"
+          echo "smoke test ok: amd64 image carries upstream version $built"
 
       - name: Summary
         env:
           IMAGE: ${{ steps.ver.outputs.image }}
-          VERSION: ${{ steps.ver.outputs.version }}
+          VERSION: ${{ steps.meta.outputs.version }}
           REF: ${{ steps.ver.outputs.ref }}
           BASE_IMAGE: ${{ inputs.base_image }}
+          CUDA_ARCHS: ${{ inputs.cuda_archs }}
           PUSHED: ${{ inputs.push }}
         run: |
           {
-            echo "### SmallTide CUDA container"
+            echo "### SmallTide CUDA container (linux/amd64)"
             echo ""
             echo "| | |"
             echo "|---|---|"
-            echo "| Upstream | \`${UPSTREAM_REPO}@${REF}\` |"
+            echo "| Upstream fetched | \`${UPSTREAM_REPO}@${REF}\` |"
             echo "| Version | \`${VERSION}\` |"
-            echo "| Base image | \`${BASE_IMAGE}\` (arm64; precompiled tree laid in, no compile) |"
-            echo "| Platform | \`linux/arm64\` (upstream ships an aarch64 binary) |"
-            echo "| Tags | \`${IMAGE}:latest\`, \`${IMAGE}:${VERSION}\` |"
+            echo "| Base image | \`${BASE_IMAGE}\` (amd64; compiled tree laid in) |"
+            echo "| Platform | \`linux/amd64\` (compiled from upstream source; no linux-x86_64 prebuilt exists) |"
+            echo "| CUDA kernels embedded | \`${CUDA_ARCHS}\` |"
+            echo "| Tags | \`${IMAGE}:latest\`, \`${IMAGE}:${VERSION}\`, \`${IMAGE}:cuda-${VERSION}\`, \`${IMAGE}:cuda-latest\` |"
             echo "| Pushed | ${PUSHED} |"
             echo ""
             echo "Auto-install is disabled (\`SMALLTIDE_AUTO_SETUP=0\`) and the entrypoint serves directly."

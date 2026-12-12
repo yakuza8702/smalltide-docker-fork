@@ -1,64 +1,108 @@
 # syntax=docker/dockerfile:1
 #
-# SmallTide CUDA container — NO COMPILE. The upstream v0.3.7 release ships a precompiled
-# linux-aarch64 CUDA tree (smalltide-v0.3.7-linux-aarch64-cuda.tar.gz), so this image just
-# downloads that tarball, verifies its sha256, and lays it into an arm64 Ubuntu base. The
-# expensive cargo/Rust+CUDA build is gone; the whole build is one download + one apt install.
+# SmallTide CUDA container — linux/amd64, compiled from upstream source.
 #
-# The precompiled binary is aarch64, so the image is built for linux/arm64 (see the workflow's
-# --platform). It needs only the NVIDIA driver's libcuda.so.1 at run time (no CUDA Toolkit),
-# which the NVIDIA container runtime injects.
+# Upstream (raspy135/SmallTide) ships no Linux x86_64 prebuilt: its CUDA tarball is
+# linux-aarch64 (DGX Spark / GB10) and its x64 builds are Windows zips. So this image
+# follows upstream's own docker/Dockerfile.cuda recipe: build smalltide-cli with the
+# CUDA toolkit, embedding multi-arch .cubin kernels (sm_120,sm_89,sm_86,sm_80 —
+# RTX 50/40/30 & RTX PRO) directly in the binary. The runtime image then needs only
+# the host NVIDIA driver (libcuda.so.1), injected by the NVIDIA container runtime.
+#
+# The build context is an upstream checkout at the release tag resolved by the
+# workflow (.github/workflows/build-cuda.yml checks out raspy135/SmallTide first,
+# then builds with that tree as context), so every run compiles the newest upstream
+# sources and the image is tagged with the upstream version.
 #
 # Auto-install is OFF: SMALLTIDE_AUTO_SETUP=0 is baked in and the entrypoint serves directly.
 
+ARG CUDA_IMAGE=nvidia/cuda:12.8.1-devel-ubuntu24.04
 ARG BASE_IMAGE=ubuntu:24.04
-ARG RELEASE_TARBALL=https://github.com/raspy135/SmallTide/releases/download/v0.3.7/smalltide-v0.3.7-linux-aarch64-cuda.tar.gz
-ARG RELEASE_SHA256=f1044e52ba5014e9dba2ec486c78873b7e7f4e3c200190ef28265645d488d527
+ARG CUDA_ARCH=sm_120,sm_89,sm_86,sm_80
+ARG UPSTREAM_REF=unknown
 
 # ---------------------------------------------------------------------------------------------
-# stage 1: fetch + verify + unpack the precompiled release tree (runs on the build platform)
+# stage 1: compile smalltide-cli from the upstream tree (amd64 builder with nvcc)
 # ---------------------------------------------------------------------------------------------
-FROM --platform=linux/amd64 ${BASE_IMAGE} AS fetch
-ARG RELEASE_TARBALL
-ARG RELEASE_SHA256
-RUN set -eux; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates curl; \
-    rm -rf /var/lib/apt/lists/*; \
-    curl -fsSL -o /tmp/release.tar.gz "$RELEASE_TARBALL"; \
-    echo "${RELEASE_SHA256}  /tmp/release.tar.gz" | sha256sum -c -; \
-    mkdir -p /out; \
-    tar xzf /tmp/release.tar.gz -C /out --strip-components=1; \
-    rm -f /tmp/release.tar.gz
+FROM --platform=linux/amd64 ${CUDA_IMAGE} AS build
+ARG CUDA_ARCH
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl build-essential pkg-config python3 \
+ && rm -rf /var/lib/apt/lists/*
+
+ENV PATH=/usr/local/cuda/bin:/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    CUDA_PATH=/usr/local/cuda \
+    SMALLTIDE_CUDA_ARCH=${CUDA_ARCH}
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
+ && nvcc --version | head -n 4
+
+WORKDIR /src
+COPY . .
+
+# Upstream's VERSION file lags its release tags (v0.3.8 tarball says 0.3.8, the git tag
+# tree still says 0.3.7). When building a release tag, align VERSION with the tag so the
+# image reports the release it was built from; branch builds keep upstream's file.
+ARG UPSTREAM_REF
+RUN case "$UPSTREAM_REF" in \
+      v[0-9]*.[0-9]*.[0-9]*) printf '%s\n' "${UPSTREAM_REF#v}" > /src/VERSION; echo "[docker-cuda] VERSION aligned to release tag $UPSTREAM_REF" ;; \
+      *) echo "[docker-cuda] non-release ref '$UPSTREAM_REF': keeping upstream VERSION $(cat /src/VERSION)" ;; \
+    esac
+
+# Build smalltide-cli with embedded multi-arch CUDA cubins and verify every requested arch compiled.
+# (build.rs silently embeds empty placeholders when nvcc is missing, hence the size check.)
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/root/.cargo/git \
+    --mount=type=cache,target=/src/target \
+    cargo build --release -p smalltide-cli --bin smalltide-cli \
+ && for a in $(echo "$CUDA_ARCH" | tr ',' ' '); do \
+        f=$(find /src/target/release/build -name "smalltide_${a}.cubin" -print -quit); \
+        sz=$( [ -n "$f" ] && stat -c %s "$f" || echo 0 ); \
+        echo "[docker-cuda] $a cubin: ${sz} bytes ($f)"; \
+        [ "$sz" -gt 1024 ] || { echo "ERROR: missing/empty cubin for $a" >&2; exit 1; }; \
+    done \
+ && python3 -c "import struct; m=struct.unpack('<H', open('/src/target/release/smalltide-cli','rb').read(20)[18:20])[0]; assert m==62, f'ELF machine {m} != 62 (x86-64)'; print('[docker-cuda] smalltide-cli: ELF x86-64 ok')" \
+ && mkdir -p /out/scripts /out/profiles /out/bench \
+ && install -m 755 /src/target/release/smalltide-cli /out/smalltide-cli \
+ && install -m 755 /src/smalltide.sh /out/smalltide.sh \
+ && install -m 755 /src/scripts/download_qwen4.sh /out/scripts/download_qwen4.sh \
+ && install -m 755 /src/scripts/download_inkling2.sh /out/scripts/download_inkling2.sh \
+ && install -m 755 /src/bench/cloud_bench.sh /out/bench/cloud_bench.sh \
+ && cp /src/bench/bench.py /src/bench/edit_source.py.txt /out/bench/ \
+ && cp /src/profiles/*.json /out/profiles/ \
+ && cp /src/.env.*.example /src/VERSION /src/LICENSE /out/ \
+ && cat /out/VERSION
 
 # ---------------------------------------------------------------------------------------------
-# stage 2: arm64 runtime — ubuntu + tini/python3/curl, then the precompiled tree at /opt/smalltide
+# stage 2: amd64 runtime — ubuntu + tini/python3/curl, then the compiled tree at /opt/smalltide
 # ---------------------------------------------------------------------------------------------
-FROM --platform=linux/arm64 ${BASE_IMAGE}
+FROM --platform=linux/amd64 ${BASE_IMAGE}
 ARG GITHUB_SHA=unknown
+ARG UPSTREAM_REF=unknown
 
 LABEL org.opencontainers.image.title="SmallTide CUDA (smalltide-docker)" \
-      org.opencontainers.image.description="Adaptive native NVFP4 MoE inference for Qwen4-35B-A3B on NVIDIA CUDA GPUs; precompiled upstream v0.3.7 aarch64 tree, no local compile" \
+      org.opencontainers.image.description="Adaptive native NVFP4 MoE inference for Qwen4-35B-A3B on NVIDIA CUDA GPUs (linux/amd64); compiled from raspy135/SmallTide @ ${UPSTREAM_REF} with embedded sm_120,sm_89,sm_86,sm_80 cubins" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.base.name="ubuntu:24.04" \
       org.opencontainers.image.revision="${GITHUB_SHA}"
 
-RUN set -eux; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends tini python3 curl ca-certificates; \
-    rm -rf /var/lib/apt/lists/*
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl python3 tini \
+ && rm -rf /var/lib/apt/lists/*
 
-# Clean swap: no stale tree; lay the precompiled release in.
-RUN rm -rf /opt/smalltide
-COPY --from=fetch /out /opt/smalltide
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    LD_LIBRARY_PATH=/usr/lib/wsl/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64 \
+    SMALLTIDE_APP_DIR=/opt/smalltide \
+    SMALLTIDE_AUTO_SETUP=0
 
-# Auto-install off: the entrypoint never downloads or packs, and serve() must not either.
-ENV SMALLTIDE_AUTO_SETUP=0
+COPY --from=build /out /opt/smalltide
 
 WORKDIR /data
 VOLUME /data
 EXPOSE 8000
 
-# Serve directly instead of the base image's cloud-bench entrypoint.
+# Serve directly instead of upstream's cloud_bench entrypoint.
 ENTRYPOINT ["tini", "--", "/opt/smalltide/smalltide-cli"]
 CMD ["serve", "/data/.env"]
