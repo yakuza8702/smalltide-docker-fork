@@ -582,6 +582,19 @@ index 0000000..bed4052
 +        }
 +    }
 +}
+diff --git a/crates/smalltide-cli/src/gpu.rs b/crates/smalltide-cli/src/gpu.rs
+index ae70c3a..ef54e77 100644
+--- a/crates/smalltide-cli/src/gpu.rs
++++ b/crates/smalltide-cli/src/gpu.rs
+@@ -347,6 +347,8 @@ impl ComputeBackend for GpuBackend {
+     fn qwen4_scale_silu(&self, x: DeviceBuf, scale: f32, n: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_scale_silu(x, scale, n, stream)) }
+     fn qwen4_hc_mix_reduce(&self, out: DeviceBuf, w_up: DeviceBuf, h_norm: DeviceBuf, rows: usize, hc_count: usize, hidden: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_hc_mix_reduce(out, w_up, h_norm, rows, hc_count, hidden, stream)) }
+     fn qwen4_hc_inject(&self, hyper: DeviceBuf, y: DeviceBuf, inj_raw: DeviceBuf, next_norm: Option<(DeviceBuf, DeviceBuf, f32)>, shared_add: Option<(DeviceBuf, DeviceBuf)>, rows: usize, hc_count: usize, hidden: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_hc_inject(hyper, y, inj_raw, next_norm, shared_add, rows, hc_count, hidden, stream)) }
++    #[allow(clippy::too_many_arguments)]
++    fn qwen4_decensor_apply(&self, hyper: DeviceBuf, dirs: DeviceBuf, slots: DeviceBuf, n_embd: usize, n_modes: usize, strength: f32, layer: usize, rows: usize, hc_count: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_decensor_apply(hyper, dirs, slots, n_embd, n_modes, strength, layer, rows, hc_count, stream)) }
+     fn qwen4_ple_gate(&self, gv_out: DeviceBuf, key_normed: DeviceBuf, query_normed: DeviceBuf, value: DeviceBuf, rows: usize, hc_count: usize, hidden: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_ple_gate(gv_out, key_normed, query_normed, value, rows, hc_count, hidden, stream)) }
+     fn qwen4_ple_conv_add(&self, hyper: DeviceBuf, state: DeviceBuf, gv: DeviceBuf, gv_norm: DeviceBuf, weight: DeviceBuf, hist: Option<DeviceBuf>, dim: usize, rows: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_ple_conv_add(hyper, state, gv, gv_norm, weight, hist, dim, rows, stream)) }
+     fn qwen4_gdn_conv1d_silu(&self, out: DeviceBuf, state: DeviceBuf, x: DeviceBuf, weight: DeviceBuf, hist: Option<DeviceBuf>, dim: usize, rows: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_gdn_conv1d_silu(out, state, x, weight, hist, dim, rows, stream)) }
 diff --git a/crates/smalltide-cli/src/lib.rs b/crates/smalltide-cli/src/lib.rs
 index d65e6c3..2752204 100644
 --- a/crates/smalltide-cli/src/lib.rs
