@@ -3,6 +3,18 @@
 CUDA container for [SmallTide](https://github.com/raspy135/SmallTide) built by GitHub Actions and
 pushed to `ghcr.io/yakuza8702/smalltide-docker`.
 
+## `abliterated` branch: Qwen4 runtime decensor
+
+The `abliterated` branch adds runtime decensor support for the Qwen4 engine (llamAmpere/PolyStrata
+controlvector GGUF maps, plus built-in map extraction) via
+`patches/smalltide-decensor.patch`. Workflow runs dispatched from this branch apply the patch
+against upstream `v0.4.1`, stage `docs/DECENSOR.md` into the image, and publish
+`ghcr.io/yakuza8702/smalltide-docker:abliterated` (plus `:cuda-abliterated` and
+`:<version>-abliterated`). Main-branch builds still publish `:latest`.
+
+See [`docs/DECENSOR.md`](docs/DECENSOR.md) for the workflow, architecture, env/CLI flags, map
+compatibility and how to rebase/update the patch on future upstream releases.
+
 Upstream ships **no Linux x86_64 prebuilt at all**: its CUDA tarball is `linux-aarch64` (DGX
 Spark / GB10) and its x64 builds are Windows zips. So this repo **compiles SmallTide from upstream
 source for linux/amd64**, following upstream's own `docker/Dockerfile.cuda` recipe: an
@@ -90,7 +102,9 @@ here is a copy of the working one plus `SMALLTIDE_AUTO_SETUP=0` and `SMALLTIDE_K
 | path | purpose |
 |---|---|
 | `Dockerfile.cuda` | two-stage build: compile upstream source in a CUDA devel builder (amd64), lay the tree into an amd64 base |
-| `.github/workflows/build-cuda.yml` | dispatch workflow: fetch newest upstream release, buildx linux/amd64 compile + push, smoke test |
+| `.github/workflows/build-cuda.yml` | dispatch workflow: fetch upstream ref, apply `patches/*.patch`, stage `docs/`, buildx linux/amd64 compile + push, smoke test |
+| `patches/smalltide-decensor.patch` | Qwen4 runtime decensor patch applied to upstream `v0.4.1` on the `abliterated` branch |
+| `docs/DECENSOR.md` | full workflow/architecture/config docs for the `abliterated` branch and runtime decensor |
 | `compose.yaml` | runs the image, auto-install off, GPU reservation, port 8154 |
 | `.env` | 12 GB class engine profile for the Qwen4 checkpoint |
 | `download.sh` | resumable weights + drafter download |

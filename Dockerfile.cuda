@@ -63,8 +63,9 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
         [ "$sz" -gt 1024 ] || { echo "ERROR: missing/empty cubin for $a" >&2; exit 1; }; \
     done \
  && python3 -c "import struct; m=struct.unpack('<H', open('/src/target/release/smalltide-cli','rb').read(20)[18:20])[0]; assert m==62, f'ELF machine {m} != 62 (x86-64)'; print('[docker-cuda] smalltide-cli: ELF x86-64 ok')" \
- && mkdir -p /out/scripts /out/profiles /out/bench \
+ && mkdir -p /out/scripts /out/profiles /out/bench /out/docs \
  && install -m 755 /src/target/release/smalltide-cli /out/smalltide-cli \
+ && if [ -f /src/docs/DECENSOR.md ]; then install -m 644 /src/docs/DECENSOR.md /out/docs/DECENSOR.md; fi \
  && install -m 755 /src/smalltide.sh /out/smalltide.sh \
  && install -m 755 /src/scripts/download_qwen4.sh /out/scripts/download_qwen4.sh \
  && install -m 755 /src/scripts/download_inkling2.sh /out/scripts/download_inkling2.sh \
