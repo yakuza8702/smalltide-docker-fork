@@ -1,0 +1,103 @@
+diff --git a/crates/smalltide-cli/src/glm5_server.rs b/crates/smalltide-cli/src/glm5_server.rs
+index c0b9d23..e6a3d78 100644
+--- a/crates/smalltide-cli/src/glm5_server.rs
++++ b/crates/smalltide-cli/src/glm5_server.rs
+@@ -174,6 +174,14 @@ fn glm5_engine_config_from_env() -> Glm5EngineConfig {
+     let rescue_nvme_must_threshold = env_f32("SMALLTIDE_RESCUE_NVME_THRESHOLD", 0.30);
+ 
+     let kv_tokens = env_usize("SMALLTIDE_KV_TOKENS", 0);
++    let decensor_map = env_str("SMALLTIDE_DECENSOR")
++        .filter(|v| {
++            let l = v.to_ascii_lowercase();
++            !matches!(l.as_str(), "" | "off" | "0" | "false" | "no" | "auto" | "on" | "1" | "true" | "yes")
++        })
++        .map(PathBuf::from)
++        .or_else(|| env_str("SMALLTIDE_DECENSOR_MAP").map(PathBuf::from));
++    let decensor_strength = env_f32("SMALLTIDE_DECENSOR_STRENGTH", 1.0);
+ 
+     Glm5EngineConfig {
+         dense_precision,
+@@ -189,6 +197,8 @@ fn glm5_engine_config_from_env() -> Glm5EngineConfig {
+         drafter,
+         dflash2_dir,
+         spec_min_conf,
++        decensor_map,
++        decensor_strength,
+         pager: Glm5TidePagerConfig {
+             vram_budget_bytes: vram_gib << 30,
+             ram_budget_bytes: ram_gib << 30,
+diff --git a/crates/smalltide-model-glm5/src/engine.rs b/crates/smalltide-model-glm5/src/engine.rs
+index bd2b4bd..09fe07e 100644
+--- a/crates/smalltide-model-glm5/src/engine.rs
++++ b/crates/smalltide-model-glm5/src/engine.rs
+@@ -17,6 +17,7 @@ use crate::weights::{
+ };
+ use smalltide_backend_cuda::{CudaBackend, Glm5DsaPagedSlice, Glm5KdaMultiSlice};
+ use smalltide_core::{ComputeBackend, DeviceBuf, PinnedBuf, QueueKind, Result, SmallTideError, Stream};
++use smalltide_core::decensor::{load_decensor_map, upload_decensor, UploadedDecensor};
+ use smalltide_io::quant::bf16_to_f32;
+ use smalltide_io::stide_pack::StidePackReader;
+ use std::path::{Path, PathBuf};
+@@ -78,6 +79,9 @@ pub struct Glm5EngineConfig {
+     /// selector's probabilities up to it) falls below this. `0` verifies every drafted token.
+     pub spec_min_conf: f32,
+     pub pager: Glm5TidePagerConfig,
++    /// Optional runtime decensor controlvector GGUF map for GLM-5 (geometry matched by n_embd/layers).
++    pub decensor_map: Option<PathBuf>,
++    pub decensor_strength: f32,
+ }
+ 
+ /// Drafter of the speculative decode step.
+@@ -106,6 +110,8 @@ impl Default for Glm5EngineConfig {
+             dflash2_dir: None,
+             spec_min_conf: 0.0,
+             pager: Glm5TidePagerConfig::default(),
++            decensor_map: None,
++            decensor_strength: 1.0,
+         }
+     }
+ }
+@@ -557,6 +563,12 @@ impl Glm5Engine {
+             },
+         );
+ 
++        let decensor = if let Some(map_path) = ecfg.decensor_map.as_ref() {
++            let map = load_decensor_map(map_path, cfg.num_hidden_layers, cfg.hidden_size)?;
++            Some(upload_decensor(&backend, &map, ecfg.decensor_strength, stream)?)
++        } else {
++            None
++        };
+         Ok(Self {
+             cfg,
+             backend,
+@@ -580,6 +592,7 @@ impl Glm5Engine {
+             spec_rollback,
+             spec_draft_k,
+             spec_min_conf,
++            decensor,
+             verify_cap_rows,
+             d_last_h,
+             d_mtp_prev_hs,
+@@ -926,6 +939,22 @@ impl Glm5Engine {
+                     stream,
+                 )?;
+             }
++            // Runtime decensor: project refusal-basis directions out of every mHC stream after this
++            // layer's residual write (same generic backend op as Qwen4; map geometry n_embd/hc streams).
++            if let Some(dec) = self.decensor.as_ref() {
++                b.decensor_apply(
++                    streams_cur,
++                    dec.dirs,
++                    dec.slots,
++                    dec.n_embd,
++                    dec.n_modes,
++                    dec.strength,
++                    l,
++                    rows,
++                    cfg.hc_mult,
++                    stream,
++                )?;
++            }
+             // DFlash 2 context feature: the mean of the mHC streams after a tapped layer.
+             if let Some(df) = self.dflash.as_ref() {
+                 if let Some(t) = df.tap_index(l) {

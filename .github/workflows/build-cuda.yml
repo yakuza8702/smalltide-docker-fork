@@ -124,6 +124,9 @@ jobs:
           for patch in "${patches[@]}"; do
             echo "Applying $(basename "$patch")"
             git -C upstream apply --verbose "$patch"
+            git -C upstream apply --reverse --check "$patch" || {
+              echo "::error::$(basename "$patch") did not take effect in upstream/"; exit 1;
+            }
           done
           echo "Applied ${#patches[@]} patch(es) to upstream"
 

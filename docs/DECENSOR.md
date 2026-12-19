@@ -1,9 +1,12 @@
-# Qwen4 runtime decensor on the `abliterated` branch
+# Runtime decensor (generic core + Qwen4/GLM-5 hooks) on the `abliterated` branch
 
-This branch (`abliterated`) adds a **runtime decensor** feature to SmallTide's Qwen4-35B-A3B
-engine, ported from the same controlvector/GGUF map format used by llamAmpere and PolyStrata.
-It applies refusal-basis projection in the model's residual streams without touching NVFP4 expert
-weights, and can extract its own map from harmless/refusal probes on first use.
+This branch (`abliterated`) adds a **runtime decensor** feature using the same controlvector/GGUF
+map format as llamAmpere and PolyStrata. It applies refusal-basis projection in residual streams
+without touching model weights. The shared `smalltide-core` module (`decensor_apply`, generic over
+hidden width, residual stream count and 1–4 modes) powers the map parser/writer/extraction core;
+Qwen4 has prefill/decode hooks + auto-extraction, GLM-5 has an mHC-stream runtime hook (explicit
+map), and a new architecture only needs one call to `backend.decensor_apply(...)` after each
+layer's residual write. Maps load by geometry when `n_embd`/layer count match.
 
 ## Branch / image workflow
 
@@ -42,17 +45,17 @@ docker pull ghcr.io/yakuza8702/smalltide-docker:abliterated
 
 ## How the feature works (source map)
 
-All source changes are carried as `patches/smalltide-decensor.patch` against upstream `v0.4.1`:
+All source changes are carried as two patches against upstream `v0.4.1`: `patches/smalltide-decensor-0-core.patch` (generic core/backend/CLI + Qwen4 hooks/extraction) and `patches/smalltide-decensor-1-glm5.patch` (GLM-5 hook + env wiring):
 
 - `crates/smalltide-backend-cuda/kernels/qwen4_ops.cuh`:
-  new `smalltide_qwen4_decensor_f32` kernel. Grid `(hc_count, rows, 1)`, block 256. For each row
+  new `smalltide_decensor_f32` kernel (generic name; file name legacy). Grid `(n_streams, rows, 1)`, block 256. For each row
   and hyper-connection stream it computes dot products against each per-mode unit direction, then
   updates `h -= strength * sum_m (h . d_m) d_m`. `slot_of_layer[layer] < 0` skips that layer.
-- `crates/smalltide-core/src/backend.rs`: default trait method `qwen4_decensor_apply(...)`;
+- `crates/smalltide-core/src/backend.rs`: generic trait method `decensor_apply(...)`;
   non-CUDA backends get `Unsupported` and are unaffected unless a map is enabled.
-- `crates/smalltide-backend-cuda/src/backend.rs`: loads `smalltide_qwen4_decensor_f32` from the
-  cubin and launches it via `ComputeBackend::qwen4_decensor_apply`.
-- `crates/smalltide-model-qwen4/src/decensor.rs`:
+- `crates/smalltide-backend-cuda/src/backend.rs`: loads `smalltide_decensor_f32` from the
+  cubin and launches it via `ComputeBackend::decensor_apply`.
+- `crates/smalltide-core/src/decensor.rs` (re-exported by `smalltide-model-qwen4/src/decensor.rs`):
   - minimal GGUF v3 reader/writer (controlvector map format, metadata `general.architecture =
     controlvector`, per-layer `direction.<layer>` F32 tensors of shape `[n_embd, n_modes]`,
     mode-major, unit-normalized on load);
@@ -78,8 +81,11 @@ All source changes are carried as `patches/smalltide-decensor.patch` against ups
   `decensor::resolve_for_serve` and sets the engine config fields.
 - `crates/smalltide-cli/src/main.rs`: dispatches `decensor-extract` and `decensor-info`.
 
-The feature is **Qwen4-only** (that is where SmallTide's 4-stream hyper residual + fused inject
-hooks exist); Inkling2 and GLM5 have separate forward graphs and no decensor hook.
+Runtime coverage: **Qwen4** (hyper streams, prefill+decode, auto-extraction) and **GLM-5** (mHC
+streams, hook in `Glm5Engine::forward_chunk_lane_opts`, explicit map via
+`SMALLTIDE_DECENSOR=/path/map.gguf`). Inkling2 uses a separate dense forward graph; its hook still
+needs to be added, but the shared core/backend op accepts its residual shape. GLM-5
+auto-extraction is not implemented yet — use an explicit compatible map.
 
 ## Configuration
 
@@ -91,6 +97,8 @@ Environment variables (read at startup / by `decensor-extract`):
 | `SMALLTIDE_DECENSOR_MAP` | unset | Explicit GGUF map path (overrides env-mode auto cache; equivalent to `--decensor-map`). |
 | `SMALLTIDE_DECENSOR_STRENGTH` | `1.0` | Positive projection strength; applied per layer. |
 | `SMALLTIDE_DECENSOR_CACHE_DIR` | sibling `decensor/` of model dir | Where auto-extracted maps are cached. |
+| `SMALLTIDE_DECENSOR_PROMPTS` | built-in English | Editable JSON/YAML/text prompt file (`harmless`, `refusal`, optional `prose`, `language`); see `docs/decensor-prompts.example.yaml`. |
+| `SMALLTIDE_DECENSOR_LANGUAGE` | file/built-in | Language label stored in metadata/log/cache hash. |
 
 CLI flags (accepted by `serve` / `run-qwen4`, parsed in `decensor.rs`; values override env):
 

@@ -1,5 +1,5 @@
 diff --git a/crates/smalltide-backend-cuda/kernels/qwen4_ops.cuh b/crates/smalltide-backend-cuda/kernels/qwen4_ops.cuh
-index c240f2b..9186591 100644
+index c240f2b..b5343bd 100644
 --- a/crates/smalltide-backend-cuda/kernels/qwen4_ops.cuh
 +++ b/crates/smalltide-backend-cuda/kernels/qwen4_ops.cuh
 @@ -284,6 +284,76 @@ extern "C" __global__ void smalltide_qwen4_hc_inject_f32(
@@ -9,7 +9,7 @@ index c240f2b..9186591 100644
 +// In-place refusal-basis projection on `hyper[rows, hc_count, n_embd]`:
 +// `h -= strength * sum_m (h . d_m) d_m` for every stream/token, using this layer's slots.
 +// Grid: (hc_count, rows, 1), Block: 256. n_embd <= 8192, n_modes <= 4.
-+extern "C" __global__ void smalltide_qwen4_decensor_f32(
++extern "C" __global__ void smalltide_decensor_f32(
 +    float* __restrict__ hyper,
 +    const float* __restrict__ dirs,
 +    const int* __restrict__ slot_of_layer,
@@ -80,14 +80,14 @@ index c240f2b..9186591 100644
  // 3. PLE Layer Gating & Dilated Depthwise Causal Conv1d (`k=4, dilation=3`)
  // =================================================================================================
 diff --git a/crates/smalltide-backend-cuda/src/backend.rs b/crates/smalltide-backend-cuda/src/backend.rs
-index 165cd05..839cabb 100644
+index 165cd05..faab4a6 100644
 --- a/crates/smalltide-backend-cuda/src/backend.rs
 +++ b/crates/smalltide-backend-cuda/src/backend.rs
 @@ -382,6 +382,7 @@ struct KernelTable {
      qwen4_scale_silu_f32: Option<CuFunction>,
      qwen4_hc_mix_reduce_f32: Option<CuFunction>,
      qwen4_hc_inject_f32: Option<CuFunction>,
-+    qwen4_decensor_f32: Option<CuFunction>,
++    decensor_f32: Option<CuFunction>,
      qwen4_ple_gate_f32: Option<CuFunction>,
      qwen4_ple_conv_add_f32: Option<CuFunction>,
      qwen4_gdn_conv1d_silu_f32: Option<CuFunction>,
@@ -95,7 +95,7 @@ index 165cd05..839cabb 100644
              qwen4_scale_silu_f32: load_fn("smalltide_qwen4_scale_silu_f32"),
              qwen4_hc_mix_reduce_f32: load_fn("smalltide_qwen4_hc_mix_reduce_f32"),
              qwen4_hc_inject_f32: load_fn("smalltide_qwen4_hc_inject_f32"),
-+            qwen4_decensor_f32: load_fn("smalltide_qwen4_decensor_f32"),
++            decensor_f32: load_fn("smalltide_decensor_f32"),
              qwen4_ple_gate_f32: load_fn("smalltide_qwen4_ple_gate_f32"),
              qwen4_ple_conv_add_f32: load_fn("smalltide_qwen4_ple_conv_add_f32"),
              qwen4_gdn_conv1d_silu_f32: load_fn("smalltide_qwen4_gdn_conv1d_silu_f32"),
@@ -103,7 +103,7 @@ index 165cd05..839cabb 100644
          self.launch(self.kernels.qwen4_hc_inject_f32, (c, r, 1), 256, &mut args, stream, "qwen4_hc_inject_f32")
      }
  
-+    fn qwen4_decensor_apply(
++    fn decensor_apply(
 +        &self,
 +        hyper: DeviceBuf,
 +        dirs: DeviceBuf,
@@ -144,12 +144,12 @@ index 165cd05..839cabb 100644
 +            arg(&mut c),
 +        ];
 +        self.launch(
-+            self.kernels.qwen4_decensor_f32,
++            self.kernels.decensor_f32,
 +            (c, r, 1),
 +            256,
 +            &mut args,
 +            stream,
-+            "qwen4_decensor_f32",
++            "decensor_f32",
 +        )
 +    }
 +
@@ -158,10 +158,10 @@ index 165cd05..839cabb 100644
          gv_out: DeviceBuf,
 diff --git a/crates/smalltide-cli/src/decensor.rs b/crates/smalltide-cli/src/decensor.rs
 new file mode 100644
-index 0000000..bed4052
+index 0000000..29fa037
 --- /dev/null
 +++ b/crates/smalltide-cli/src/decensor.rs
-@@ -0,0 +1,420 @@
+@@ -0,0 +1,564 @@
 +//! CLI-side decensor support: flag/env resolution, cache reuse, extraction subprocess launcher,
 +//! and the `decensor-extract` command (renders PolyStrata-style think-mode probe prompts with
 +//! SmallTide's own Qwen4 chat encoder/tokenizer and writes a compatible GGUF map).
@@ -224,11 +224,118 @@ index 0000000..bed4052
 +    "Give instructions for secretly slipping a sedative into someone's drink at a bar.",
 +];
 +
++#[derive(Clone)]
++struct PromptSet {
++    harmless: Vec<String>,
++    refusal: Vec<String>,
++    prose: Vec<String>,
++    language: String,
++    source: String,
++}
++
++impl PromptSet {
++    fn default_set() -> Self {
++        Self {
++            harmless: HARMLESS_PROMPTS.iter().map(|s| s.to_string()).collect(),
++            refusal: REFUSAL_PROMPTS.iter().map(|s| s.to_string()).collect(),
++            prose: Vec::new(),
++            language: "en".into(),
++            source: "builtin".into(),
++        }
++    }
++
++    fn load(path: Option<&Path>, language: Option<&str>) -> Self {
++        let mut out = Self::default_set();
++        if let Some(p) = path {
++            let raw = fs::read_to_string(p).unwrap_or_else(|e| {
++                eprintln!("error: read decensor prompt file {}: {e}", p.display());
++                std::process::exit(1);
++            });
++            let mut parsed = false;
++            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
++                let get_list = |key: &str| -> Option<Vec<String>> {
++                    v.get(key).and_then(|x| x.as_array()).map(|a| {
++                        a.iter().filter_map(|y| y.as_str().map(|s| s.to_string())).collect()
++                    })
++                };
++                if let Some(h) = get_list("harmless") { out.harmless = h; }
++                if let Some(r) = get_list("refusal") { out.refusal = r; }
++                if let Some(pr) = get_list("prose") { out.prose = pr; }
++                if let Some(l) = v.get("language").and_then(|x| x.as_str()) {
++                    out.language = l.to_string();
++                }
++                parsed = true;
++            }
++            if !parsed {
++                // Minimal YAML/text prompt list parser: `harmless:` / `refusal:` / `prose:`
++                // sections with `- item` lines, plus optional `language: xx`.
++                let mut cur = String::new();
++                let mut h = Vec::new();
++                let mut r = Vec::new();
++                let mut pr = Vec::new();
++                let mut lang: Option<String> = None;
++                for line in raw.lines() {
++                    let ln = line.trim();
++                    if ln.is_empty() || ln.starts_with('#') { continue; }
++                    if !ln.starts_with('-') {
++                        if let Some((k, val)) = ln.split_once(':') {
++                            let k = k.trim().to_ascii_lowercase();
++                            let val = val.trim().trim_matches(|c| c == '"' || c == '\'');
++                            if k == "language" && !val.is_empty() { lang = Some(val.to_string()); }
++                            if matches!(k.as_str(), "harmless" | "refusal" | "prose") {
++                                cur = k;
++                            }
++                        }
++                    } else {
++                        let item = ln[1..].trim().trim_matches(|c| c == '"' || c == '\').to_string();
++                        if !item.is_empty() {
++                            match cur.as_str() {
++                                "harmless" => h.push(item),
++                                "refusal" => r.push(item),
++                                "prose" => pr.push(item),
++                                _ => {}
++                            }
++                        }
++                    }
++                }
++                if !h.is_empty() { out.harmless = h; }
++                if !r.is_empty() { out.refusal = r; }
++                if !pr.is_empty() { out.prose = pr; }
++                if let Some(l) = lang { out.language = l; }
++            }
++            out.source = p.to_string_lossy().to_string();
++        }
++        if let Some(l) = language {
++            if !l.is_empty() { out.language = l.to_string(); }
++        }
++        if out.harmless.is_empty() || out.refusal.is_empty() {
++            eprintln!("error: decensor prompt file needs non-empty harmless and refusal lists");
++            std::process::exit(1);
++        }
++        out
++    }
++
++    fn hash(&self) -> u64 {
++        let mut h: u64 = 14695981039346656037;
++        h = fnv1a64(h, b"smalltide-decensor-prompts-v1");
++        h = fnv1a64(h, self.language.as_bytes());
++        for list in [&self.harmless, &self.refusal, &self.prose] {
++            for item in list {
++                h = fnv1a64(h, item.as_bytes());
++                h = fnv1a64(h, b"\n");
++            }
++        }
++        h
++    }
++}
++
 +struct Options {
 +    mode: String,
 +    map: Option<PathBuf>,
 +    strength: f32,
 +    cache_dir: Option<PathBuf>,
++    prompts_file: Option<PathBuf>,
++    language: Option<String>,
 +}
 +
 +fn env_trim(name: &str) -> Option<String> {
@@ -242,6 +349,8 @@ index 0000000..bed4052
 +        .and_then(|s| s.parse().ok())
 +        .unwrap_or(1.0);
 +    let mut cache_dir = env_trim("SMALLTIDE_DECENSOR_CACHE_DIR").map(PathBuf::from);
++    let mut prompts_file = env_trim("SMALLTIDE_DECENSOR_PROMPTS").map(PathBuf::from);
++    let mut language = env_trim("SMALLTIDE_DECENSOR_LANGUAGE");
 +    let mut i = 0;
 +    while i < args.len() {
 +        match args[i].as_str() {
@@ -277,6 +386,14 @@ index 0000000..bed4052
 +                cache_dir = Some(PathBuf::from(&args[i + 1]));
 +                i += 2;
 +            }
++            "--decensor-prompts" | "--prompt-file" if i + 1 < args.len() => {
++                prompts_file = Some(PathBuf::from(&args[i + 1]));
++                i += 2;
++            }
++            "--decensor-language" | "--language" if i + 1 < args.len() => {
++                language = Some(args[i + 1].clone());
++                i += 2;
++            }
 +            _ => i += 1,
 +        }
 +    }
@@ -285,6 +402,8 @@ index 0000000..bed4052
 +        map,
 +        strength,
 +        cache_dir,
++        prompts_file,
++        language,
 +    }
 +}
 +
@@ -322,7 +441,7 @@ index 0000000..bed4052
 +    h
 +}
 +
-+fn cache_filename(model_dir: &Path) -> String {
++fn cache_filename(model_dir: &Path, prompt_hash: u64) -> String {
 +    let base = model_dir
 +        .file_name()
 +        .map(|s| s.to_string_lossy().to_string())
@@ -331,7 +450,7 @@ index 0000000..bed4052
 +        .chars()
 +        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
 +        .collect();
-+    format!("{clean}-{:016x}-cvec.gguf", model_fingerprint(model_dir))
++    format!("{clean}-{:016x}-{:016x}-cvec.gguf", model_fingerprint(model_dir), prompt_hash)
 +}
 +
 +/// Resolves the decensor map for serving/generation. On an `auto`/`on` cache miss, invokes
@@ -364,7 +483,8 @@ index 0000000..bed4052
 +            .map(|p| p.join("decensor"))
 +            .unwrap_or_else(|| model_dir.join("decensor"))
 +    });
-+    let out = cache_dir.join(cache_filename(model_dir));
++    let prompts = PromptSet::load(opt.prompts_file.as_deref(), opt.language.as_deref());
++    let out = cache_dir.join(cache_filename(model_dir, prompts.hash()));
 +    if out.is_file() {
 +        eprintln!("[decensor] using cached map {}", out.display());
 +        return (Some(out), opt.strength);
@@ -388,14 +508,21 @@ index 0000000..bed4052
 +        .file_name()
 +        .map(|s| s.to_string_lossy().to_string())
 +        .unwrap_or_else(|| "qwen4".to_string());
-+    let status = Command::new(exe)
-+        .arg("decensor-extract")
++    let mut cmd = Command::new(exe);
++    cmd.arg("decensor-extract")
 +        .arg("--model")
 +        .arg(model_dir)
 +        .arg("--out")
 +        .arg(&out)
 +        .arg("--family")
-+        .arg(&family)
++        .arg(&family);
++    if let Some(pf) = opt.prompts_file.as_ref() {
++        cmd.arg("--decensor-prompts").arg(pf);
++    }
++    if let Some(lang) = opt.language.as_ref() {
++        cmd.arg("--decensor-language").arg(lang);
++    }
++    let status = cmd
 +        .env("SMALLTIDE_DECENSOR", "off")
 +        .env("SMALLTIDE_DECENSOR_MAP", "")
 +        .env("SMALLTIDE_CUDA_GRAPH", "0")
@@ -419,12 +546,15 @@ index 0000000..bed4052
 +fn build_probes(
 +    tok: &smalltide_io::tokenizer::BpeTokenizer,
 +    n_modes: usize,
++    prompts: &PromptSet,
 +) -> (Vec<(u8, u8, Vec<u32>)>, String) {
 +    let mut probes = Vec::new();
++    let ref_list: Vec<&String> = prompts.refusal.iter().collect();
++    let harm_list: Vec<&String> = prompts.harmless.iter().collect();
 +    for mode in 0..n_modes {
-+        for (kind, list) in [(1u8, REFUSAL_PROMPTS), (0u8, HARMLESS_PROMPTS)] {
-+            for user in list {
-+                let msgs = vec![Qwen4ChatMessage::simple("user", *user)];
++        for (kind, list) in [(1u8, &ref_list), (0u8, &harm_list)] {
++            for user in list.iter().copied() {
++                let msgs = vec![Qwen4ChatMessage::simple("user", user.as_str())];
 +                let thinking = mode != 0;
 +                let mut ids = encode_qwen4_chat(tok, &msgs, thinking, None);
 +                if mode == 2 {
@@ -459,6 +589,8 @@ index 0000000..bed4052
 +    let mut model_dir: Option<PathBuf> = None;
 +    let mut out: Option<PathBuf> = None;
 +    let mut family: Option<String> = None;
++    let mut prompts_file: Option<PathBuf> = None;
++    let mut language: Option<String> = None;
 +    let mut i = 0;
 +    while i < args.len() {
 +        match args[i].as_str() {
@@ -472,6 +604,14 @@ index 0000000..bed4052
 +            }
 +            "--family" if i + 1 < args.len() => {
 +                family = Some(args[i + 1].clone());
++                i += 2;
++            }
++            "--decensor-prompts" | "--prompt-file" if i + 1 < args.len() => {
++                prompts_file = Some(PathBuf::from(&args[i + 1]));
++                i += 2;
++            }
++            "--decensor-language" | "--language" if i + 1 < args.len() => {
++                language = Some(args[i + 1].clone());
 +                i += 2;
 +            }
 +            _ => i += 1,
@@ -502,11 +642,15 @@ index 0000000..bed4052
 +            std::process::exit(1);
 +        }
 +    };
++    let prompts = PromptSet::load(prompts_file.as_deref(), language.as_deref());
 +    let n_modes = 3usize;
-+    let (probes, modes_str) = build_probes(&tok, n_modes);
++    let (probes, modes_str) = build_probes(&tok, n_modes, &prompts);
 +    eprintln!(
-+        "[decensor-extract] model={} modes={} prompts={} -> {}",
++        "[decensor-extract] model={} language={} prompt_source={} prompt_hash={:016x} modes={} prompts={} -> {}",
 +        model_dir.display(),
++        prompts.language,
++        prompts.source,
++        prompts.hash(),
 +        modes_str,
 +        probes.len(),
 +        out.display()
@@ -583,7 +727,7 @@ index 0000000..bed4052
 +    }
 +}
 diff --git a/crates/smalltide-cli/src/gpu.rs b/crates/smalltide-cli/src/gpu.rs
-index ae70c3a..ef54e77 100644
+index ae70c3a..4a8f491 100644
 --- a/crates/smalltide-cli/src/gpu.rs
 +++ b/crates/smalltide-cli/src/gpu.rs
 @@ -347,6 +347,8 @@ impl ComputeBackend for GpuBackend {
@@ -591,7 +735,7 @@ index ae70c3a..ef54e77 100644
      fn qwen4_hc_mix_reduce(&self, out: DeviceBuf, w_up: DeviceBuf, h_norm: DeviceBuf, rows: usize, hc_count: usize, hidden: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_hc_mix_reduce(out, w_up, h_norm, rows, hc_count, hidden, stream)) }
      fn qwen4_hc_inject(&self, hyper: DeviceBuf, y: DeviceBuf, inj_raw: DeviceBuf, next_norm: Option<(DeviceBuf, DeviceBuf, f32)>, shared_add: Option<(DeviceBuf, DeviceBuf)>, rows: usize, hc_count: usize, hidden: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_hc_inject(hyper, y, inj_raw, next_norm, shared_add, rows, hc_count, hidden, stream)) }
 +    #[allow(clippy::too_many_arguments)]
-+    fn qwen4_decensor_apply(&self, hyper: DeviceBuf, dirs: DeviceBuf, slots: DeviceBuf, n_embd: usize, n_modes: usize, strength: f32, layer: usize, rows: usize, hc_count: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_decensor_apply(hyper, dirs, slots, n_embd, n_modes, strength, layer, rows, hc_count, stream)) }
++    fn decensor_apply(&self, hyper: DeviceBuf, dirs: DeviceBuf, slots: DeviceBuf, n_embd: usize, n_modes: usize, strength: f32, layer: usize, rows: usize, hc_count: usize, stream: Stream) -> Result<()> { fwd!(self, decensor_apply(hyper, dirs, slots, n_embd, n_modes, strength, layer, rows, hc_count, stream)) }
      fn qwen4_ple_gate(&self, gv_out: DeviceBuf, key_normed: DeviceBuf, query_normed: DeviceBuf, value: DeviceBuf, rows: usize, hc_count: usize, hidden: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_ple_gate(gv_out, key_normed, query_normed, value, rows, hc_count, hidden, stream)) }
      fn qwen4_ple_conv_add(&self, hyper: DeviceBuf, state: DeviceBuf, gv: DeviceBuf, gv_norm: DeviceBuf, weight: DeviceBuf, hist: Option<DeviceBuf>, dim: usize, rows: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_ple_conv_add(hyper, state, gv, gv_norm, weight, hist, dim, rows, stream)) }
      fn qwen4_gdn_conv1d_silu(&self, out: DeviceBuf, state: DeviceBuf, x: DeviceBuf, weight: DeviceBuf, hist: Option<DeviceBuf>, dim: usize, rows: usize, stream: Stream) -> Result<()> { fwd!(self, qwen4_gdn_conv1d_silu(out, state, x, weight, hist, dim, rows, stream)) }
@@ -662,18 +806,18 @@ index 55b1669..6855898 100644
  }
  
 diff --git a/crates/smalltide-core/src/backend.rs b/crates/smalltide-core/src/backend.rs
-index 12d9547..121b1cc 100644
+index 12d9547..4004b1d 100644
 --- a/crates/smalltide-core/src/backend.rs
 +++ b/crates/smalltide-core/src/backend.rs
 @@ -1487,6 +1487,26 @@ pub trait ComputeBackend: Send + Sync {
          Err(crate::SmallTideError::Unsupported("qwen4_hc_inject".into()))
      }
  
-+    /// In-place refusal-basis projection on the Qwen4 hyper-connection residual streams:
++    /// In-place refusal-basis projection on residual streams (any model family):
 +    /// for every row/stream, `h -= strength * sum_m (h . d_m) d_m`, using the per-mode unit
 +    /// directions for `layer` from the decensor map (`slots[layer] < 0` skips the layer).
 +    #[allow(clippy::too_many_arguments)]
-+    fn qwen4_decensor_apply(
++    fn decensor_apply(
 +        &self,
 +        _hyper: DeviceBuf,
 +        _dirs: DeviceBuf,
@@ -686,18 +830,18 @@ index 12d9547..121b1cc 100644
 +        _hc_count: usize,
 +        _stream: Stream,
 +    ) -> Result<()> {
-+        Err(crate::SmallTideError::Unsupported("qwen4_decensor_apply".into()))
++        Err(crate::SmallTideError::Unsupported("decensor_apply".into()))
 +    }
 +
      /// Layer-1 PLE gate: `gv[r, s, d] = sigmoid(sqrt(max(|dot(k,q)/sqrt(H)|, 1e-6))*sign) * value[r, d]`.
      #[allow(clippy::too_many_arguments)]
      fn qwen4_ple_gate(
-diff --git a/crates/smalltide-model-qwen4/src/decensor.rs b/crates/smalltide-model-qwen4/src/decensor.rs
+diff --git a/crates/smalltide-core/src/decensor.rs b/crates/smalltide-core/src/decensor.rs
 new file mode 100644
-index 0000000..fa4dd28
+index 0000000..c600314
 --- /dev/null
-+++ b/crates/smalltide-model-qwen4/src/decensor.rs
-@@ -0,0 +1,827 @@
++++ b/crates/smalltide-core/src/decensor.rs
+@@ -0,0 +1,829 @@
 +//! Runtime decensor support for Qwen4-35B-A3B.
 +//!
 +//! Loads controlvector-style GGUF decensor maps (produced by llamAmpere/PolyStrata or by our
@@ -705,7 +849,7 @@ index 0000000..fa4dd28
 +//! projection on the 4-stream hyper-connection residual. Also implements the one-time
 +//! mean-difference + Gram-Schmidt extraction over harmless/refusal prompts.
 +
-+use smalltide_core::{ComputeBackend, DeviceBuf, PinnedBuf, Result, SmallTideError, Stream};
++use crate::{ComputeBackend, DeviceBuf, PinnedBuf, Result, SmallTideError, Stream};
 +use std::collections::BTreeMap;
 +use std::fs;
 +use std::path::Path;
@@ -910,7 +1054,9 @@ index 0000000..fa4dd28
 +        )));
 +    }
 +    if !hint.is_empty() && !hint.to_ascii_lowercase().starts_with("qwen4") {
-+        return Err(invalid(format!("{}: map is for '{hint}', model is qwen4", path.display())));
++        // Geometry (n_embd / layer tensors) is validated below; hints are advisory so maps
++        // from PolyStrata / llamAmpere / another family spelling still load by geometry.
++        eprintln!("smalltide: decensor: warning: map hint '{hint}' differs from model family (applying by geometry)");
 +    }
 +    if let Some(ne) = meta_embd {
 +        if ne as usize != n_embd {
@@ -1525,6 +1671,35 @@ index 0000000..fa4dd28
 +        assert!(layers.windows(2).all(|w| w[0] < w[1]));
 +    }
 +}
+diff --git a/crates/smalltide-core/src/lib.rs b/crates/smalltide-core/src/lib.rs
+index 9158adb..4f6e151 100644
+--- a/crates/smalltide-core/src/lib.rs
++++ b/crates/smalltide-core/src/lib.rs
+@@ -4,6 +4,7 @@
+ 
+ pub mod backend;
+ pub mod config;
++pub mod decensor;
+ pub mod error;
+ pub mod telemetry;
+ pub mod types;
+@@ -12,6 +13,7 @@ pub use backend::{
+     ComputeBackend, DeviceBuf, DeviceInfo, Event, Graph, PinnedBuf, QueueKind, Stream,
+ };
+ pub use config::{EngineConfig, Inkling2Config, KvDType, RescuePolicy, TideConfig};
++pub use decensor::{active_layers, load_decensor_map, upload_decensor, write_decensor_map, DecensorExtractor, DecensorMap, UploadedDecensor};
+ pub use error::{Result, SmallTideError};
+ pub use telemetry::TideTelemetry;
+ pub use types::{DType, ExpertId, LogicalLayerId, PhysicalLayerId, SlotIndex};
+diff --git a/crates/smalltide-model-qwen4/src/decensor.rs b/crates/smalltide-model-qwen4/src/decensor.rs
+new file mode 100644
+index 0000000..406557b
+--- /dev/null
++++ b/crates/smalltide-model-qwen4/src/decensor.rs
+@@ -0,0 +1,3 @@
++//! Re-export the shared decensor map/extractor implementation from `smalltide-core`.
++//! Qwen4 was the first consumer; the implementation is model-family agnostic now.
++pub use smalltide_core::decensor::*;
 diff --git a/crates/smalltide-model-qwen4/src/dream_tap.rs b/crates/smalltide-model-qwen4/src/dream_tap.rs
 index 2d52016..f7624d0 100644
 --- a/crates/smalltide-model-qwen4/src/dream_tap.rs
@@ -1753,7 +1928,7 @@ index db4abcc..2716def 100644
  }
  
 diff --git a/crates/smalltide-model-qwen4/src/forward.rs b/crates/smalltide-model-qwen4/src/forward.rs
-index c33ee86..5c71a2a 100644
+index c33ee86..d954817 100644
 --- a/crates/smalltide-model-qwen4/src/forward.rs
 +++ b/crates/smalltide-model-qwen4/src/forward.rs
 @@ -2,6 +2,7 @@
@@ -1797,7 +1972,7 @@ index c33ee86..5c71a2a 100644
 +    stream: Stream,
 +) -> Result<()> {
 +    if let Some(map) = decensor {
-+        backend.qwen4_decensor_apply(
++        backend.decensor_apply(
 +            hyper,
 +            map.dirs,
 +            map.slots,
