@@ -27,7 +27,7 @@ index c0b9d23..e6a3d78 100644
              vram_budget_bytes: vram_gib << 30,
              ram_budget_bytes: ram_gib << 30,
 diff --git a/crates/smalltide-model-glm5/src/engine.rs b/crates/smalltide-model-glm5/src/engine.rs
-index bd2b4bd..09fe07e 100644
+index bd2b4bd..400b8fb 100644
 --- a/crates/smalltide-model-glm5/src/engine.rs
 +++ b/crates/smalltide-model-glm5/src/engine.rs
 @@ -17,6 +17,7 @@ use crate::weights::{
@@ -57,20 +57,29 @@ index bd2b4bd..09fe07e 100644
          }
      }
  }
-@@ -557,6 +563,12 @@ impl Glm5Engine {
+@@ -344,6 +350,8 @@ pub struct Glm5Engine {
+     pub spec_rollback: Option<Glm5SpecRollback>,
+     pub spec_draft_k: usize,
+     pub spec_min_conf: f32,
++    /// Optional runtime decensor projection state for GLM-5 mHC residual streams.
++    pub decensor: Option<UploadedDecensor>,
+     verify_cap_rows: usize,
+     d_last_h: Option<DeviceBuf>,
+     d_mtp_prev_hs: Option<DeviceBuf>,
+@@ -557,6 +565,12 @@ impl Glm5Engine {
              },
          );
  
 +        let decensor = if let Some(map_path) = ecfg.decensor_map.as_ref() {
 +            let map = load_decensor_map(map_path, cfg.num_hidden_layers, cfg.hidden_size)?;
-+            Some(upload_decensor(&backend, &map, ecfg.decensor_strength, stream)?)
++            Some(upload_decensor(&backend, &map, ecfg.decensor_strength)?)
 +        } else {
 +            None
 +        };
          Ok(Self {
              cfg,
              backend,
-@@ -580,6 +592,7 @@ impl Glm5Engine {
+@@ -580,6 +594,7 @@ impl Glm5Engine {
              spec_rollback,
              spec_draft_k,
              spec_min_conf,
@@ -78,7 +87,7 @@ index bd2b4bd..09fe07e 100644
              verify_cap_rows,
              d_last_h,
              d_mtp_prev_hs,
-@@ -926,6 +939,22 @@ impl Glm5Engine {
+@@ -926,6 +941,22 @@ impl Glm5Engine {
                      stream,
                  )?;
              }
